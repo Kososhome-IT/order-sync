@@ -1,7 +1,7 @@
 import { useLoaderData, useNavigate, useRevalidator } from "react-router";
 import prisma from "../db.server";
 import { authenticate } from "../shopify.server";
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 function jsonResponse(data, status = 200) {
   return new Response(JSON.stringify(data), {
     status,
@@ -52,10 +52,7 @@ const sortOrder = url.searchParams.get("sortOrder") || "desc";
   const totalCount = await prisma.orderSync.count({
     where,
   });
-  const cursor = await prisma.orderResyncCursor.findUnique({
-    where: { id: "shopify-orders" },
-    select: { lastShopifyOrderId: true },
-  });
+  const cursor = await prisma.orderResyncCursor.findUnique({ where: { scope: "SHOPIFY_ORDER_RESYNC" } });
 
  const allowedSortFields = {
   updatedAt: "updatedAt",
@@ -81,7 +78,22 @@ const orders = await prisma.orderSync.findMany({
   sortOrder,
   totalCount,
   totalPages: Math.ceil(totalCount / pageSize),
-  resyncCursor: cursor?.lastShopifyOrderId || "0",
+  resyncCursor: cursor?.scanStartedAt
+    ? (cursor.scanMaxShopifyOrderId && cursor.scanMaxShopifyOrderId !== "0" ? cursor.scanMaxShopifyOrderId : "Initializing…")
+    : (cursor?.lastOrderId || "Not started"),
+  resyncState: cursor ? {
+    active: Boolean(cursor.scanStartedAt),
+    cursor: cursor.scanStartedAt ? cursor.scanMaxShopifyOrderId : cursor.lastOrderId,
+    runPhase: cursor.runPhase,
+    runTotal: cursor.runTotal,
+    runProcessed: cursor.runProcessed,
+    runCreated: cursor.runCreated,
+    runRetried: cursor.runRetried,
+    runSuccessful: cursor.runSuccessful,
+    runSkipped: cursor.runSkipped,
+    runFailed: cursor.runFailed,
+    runLastError: cursor.runLastError,
+  } : null,
 });
 }
 
@@ -94,6 +106,7 @@ export default function OrderSyncDashboard() {
   sortBy,
   sortOrder,
   resyncCursor,
+  resyncState: loaderResyncState,
 } = useLoaderData();
   const navigate = useNavigate();
   const revalidator = useRevalidator();
@@ -102,8 +115,9 @@ export default function OrderSyncDashboard() {
   const [retryingId, setRetryingId] = useState(null);
   const [resyncing, setResyncing] = useState(false);
   const [resyncPhase, setResyncPhase] = useState("scan");
-  const [resyncSummary, setResyncSummary] = useState(null);
+  const [resyncProgress, setResyncProgress] = useState(loaderResyncState);
   const [resyncError, setResyncError] = useState(null);
+  const resumeStarted = useRef(false);
   const [search, setSearch] = useState(loaderSearch || "");
   const showToast = (message, isError = false) => {
   shopify.toast.show(message, {
@@ -152,13 +166,12 @@ const retryOrder = async (orderSyncId) => {
 };
 const checkOutOfSyncOrders = async () => {
   setResyncing(true);
-  setResyncPhase("retry");
-  setResyncSummary(null);
+  setResyncPhase(loaderResyncState?.runPhase === "RETRY" ? "retry" : "scan");
+  setResyncProgress((previous) => ({ ...(previous || loaderResyncState || {}), active: true, runPhase: loaderResyncState?.runPhase || "SCAN" }));
   setResyncError(null);
   try {
-    const totals = { checked: 0, created: 0, retried: 0, successful: 0, skipped: 0, failed: 0 };
-    let result;
-    do {
+    let result = { hasMore: true };
+    while (result.hasMore) {
       const response = await fetch("/app/orders_resync", { method: "POST" });
       const responseText = await response.text();
       try {
@@ -170,24 +183,59 @@ const checkOutOfSyncOrders = async () => {
       if (!response.ok || !result.success) {
         throw new Error(result.error || "Order check failed");
       }
-      for (const key of Object.keys(totals)) totals[key] += result.summary?.[key] || 0;
-      setResyncPhase(result.phase || "scan");
-      setResyncSummary({ ...totals, fromCursor: result.fromCursor, toCursor: result.toCursor || result.fromCursor });
-    } while (result.hasMore);
+      if (result.progress) setResyncProgress(result.progress);
+      setResyncPhase(result.progress?.runPhase === "RETRY" ? "retry" : "scan");
+      if (result.locked) {
+        await new Promise((resolve) => setTimeout(resolve, 2000));
+        const statusResponse = await fetch("/app/orders_resync");
+        const statusText = await statusResponse.text();
+        let statusResult;
+        try {
+          statusResult = JSON.parse(statusText);
+        } catch {
+          throw new Error(`Could not read resync status: ${statusText.trim().slice(0, 240) || statusResponse.status}`);
+        }
+        if (statusResult.progress) setResyncProgress(statusResult.progress);
+        if (!statusResult.progress?.active) {
+          result = { hasMore: false, progress: statusResult.progress };
+        }
+        continue;
+      }
+    }
 
-    setResyncSummary((previous) => ({ ...previous, complete: true }));
+    const completedProgress = result.progress || resyncProgress;
     shopify.toast.show(
-      `Checked ${totals.checked}: ${totals.created} created, ${totals.retried} retried, ${totals.successful} successful, ${totals.skipped} skipped, ${totals.failed} failed`,
-      { duration: 7000, isError: totals.failed > 0 }
+      `Checked ${completedProgress?.runProcessed || 0}: ${completedProgress?.runCreated || 0} created, ${completedProgress?.runRetried || 0} retried, ${completedProgress?.runFailed || 0} failed`,
+      { duration: 7000, isError: (completedProgress?.runFailed || 0) > 0 }
     );
     revalidator.revalidate();
   } catch (error) {
     setResyncError(error.message || "Order check failed");
     shopify.toast.show(error.message || "Order check failed", { duration: 7000, isError: true });
+    revalidator.revalidate();
   } finally {
     setResyncing(false);
   }
 };
+useEffect(() => {
+  setResyncProgress(loaderResyncState);
+}, [loaderResyncState]);
+useEffect(() => {
+  if (loaderResyncState?.active && !resumeStarted.current) {
+    resumeStarted.current = true;
+    checkOutOfSyncOrders();
+  } else if (!loaderResyncState?.active) {
+    resumeStarted.current = false;
+  }
+}, [loaderResyncState?.active]);
+const visibleProgress = resyncProgress || loaderResyncState;
+const resyncActive = resyncing || Boolean(loaderResyncState?.active) || Boolean(resyncProgress?.active);
+const progressTotal = visibleProgress?.runTotal || 0;
+const progressValue = visibleProgress?.runPhase === "COMPLETED"
+  ? 100
+  : progressTotal > 0
+    ? Math.min(99, Math.floor(((visibleProgress?.runProcessed || 0) / progressTotal) * 100))
+    : 0;
   return (
     <s-page title="Order Sync Dashboard" inlineSize="large">
       <s-section padding="none">
@@ -206,8 +254,8 @@ const checkOutOfSyncOrders = async () => {
           <s-grid-item>
             <s-stack direction="inline" gap="small" alignItems="center">
               <s-badge tone="info">{orders.length} records</s-badge>
-              <s-button disabled={resyncing} onClick={checkOutOfSyncOrders}>
-                {resyncing ? (resyncPhase === "retry" ? "Retrying failed orders…" : "Checking Shopify orders…") : "Check out-of-sync orders"}
+              <s-button disabled={resyncActive} onClick={checkOutOfSyncOrders}>
+                {resyncActive ? (resyncPhase === "retry" ? "Retrying failed orders…" : "Checking Shopify orders…") : "Check out-of-sync orders"}
               </s-button>
             </s-stack>
           </s-grid-item>
@@ -226,16 +274,28 @@ const checkOutOfSyncOrders = async () => {
               or SKIP are ignored.
             </s-paragraph>
             <s-paragraph tone="subdued" padding="base">
-              Shopify order cursor: {resyncCursor}
+              Shopify order cursor: {visibleProgress?.cursor && visibleProgress.cursor !== "0" ? visibleProgress.cursor : resyncCursor}
             </s-paragraph>
+            {resyncActive || visibleProgress?.runPhase ? (
+              <s-box padding="base">
+                <s-stack gap="small">
+                  <s-text font-weight="semibold">
+                    {visibleProgress?.active ? "Resync in progress" : visibleProgress?.runPhase === "COMPLETED" ? "Last resync completed" : "Resync status"}
+                  </s-text>
+                  <progress value={progressValue} max="100" style={{ width: "100%", height: "18px" }} />
+                  <s-text tone="subdued">
+                    {progressValue}% · {visibleProgress?.runProcessed || 0} of {progressTotal} orders checked
+                    {visibleProgress?.runPhase === "RETRY" ? " · Retrying failed orders" : " · Checking Shopify orders"}
+                  </s-text>
+                  <s-text tone="subdued">
+                    Created {visibleProgress?.runCreated || 0} · Retried {visibleProgress?.runRetried || 0} · Successful {visibleProgress?.runSuccessful || 0} · Skipped {visibleProgress?.runSkipped || 0} · Failed {visibleProgress?.runFailed || 0}
+                  </s-text>
+                  {visibleProgress?.runLastError ? <s-text tone="critical">Last error: {visibleProgress.runLastError}</s-text> : null}
+                </s-stack>
+              </s-box>
+            ) : null}
             {resyncError ? (
               <s-paragraph tone="critical" padding="base">Order check failed: {resyncError}</s-paragraph>
-            ) : null}
-            {resyncSummary ? (
-              <s-paragraph tone="success" padding="base">
-                {resyncSummary.complete ? "Last check: " : "Progress: "}{resyncSummary.checked} checked, {resyncSummary.created} created, {resyncSummary.retried} retried, {resyncSummary.successful} successful, {resyncSummary.skipped} skipped, {resyncSummary.failed} failed.
-                {" "}Cursor: {resyncSummary.fromCursor} → {resyncSummary.toCursor}.
-              </s-paragraph>
             ) : null}
           </s-grid-item>
         </s-grid>
