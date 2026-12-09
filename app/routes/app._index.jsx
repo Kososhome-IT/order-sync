@@ -52,6 +52,10 @@ const sortOrder = url.searchParams.get("sortOrder") || "desc";
   const totalCount = await prisma.orderSync.count({
     where,
   });
+  const cursor = await prisma.orderResyncCursor.findUnique({
+    where: { id: "shopify-orders" },
+    select: { lastShopifyOrderId: true },
+  });
 
  const allowedSortFields = {
   updatedAt: "updatedAt",
@@ -77,6 +81,7 @@ const orders = await prisma.orderSync.findMany({
   sortOrder,
   totalCount,
   totalPages: Math.ceil(totalCount / pageSize),
+  resyncCursor: cursor?.lastShopifyOrderId || "0",
 });
 }
 
@@ -88,6 +93,7 @@ export default function OrderSyncDashboard() {
   search: loaderSearch,
   sortBy,
   sortOrder,
+  resyncCursor,
 } = useLoaderData();
   const navigate = useNavigate();
   const revalidator = useRevalidator();
@@ -95,6 +101,7 @@ export default function OrderSyncDashboard() {
   const [toast, setToast] = useState(null);
   const [retryingId, setRetryingId] = useState(null);
   const [resyncing, setResyncing] = useState(false);
+  const [resyncPhase, setResyncPhase] = useState("scan");
   const [resyncSummary, setResyncSummary] = useState(null);
   const [resyncError, setResyncError] = useState(null);
   const [search, setSearch] = useState(loaderSearch || "");
@@ -145,18 +152,33 @@ const retryOrder = async (orderSyncId) => {
 };
 const checkOutOfSyncOrders = async () => {
   setResyncing(true);
+  setResyncPhase("retry");
   setResyncSummary(null);
   setResyncError(null);
   try {
-    const response = await fetch("/app/orders_resync", { method: "POST" });
-    const result = await response.json();
-    if (!response.ok || !result.success) {
-      throw new Error(result.error || "Order check failed");
-    }
-    setResyncSummary(result.summary);
+    const totals = { checked: 0, created: 0, retried: 0, successful: 0, skipped: 0, failed: 0 };
+    let result;
+    do {
+      const response = await fetch("/app/orders_resync", { method: "POST" });
+      const responseText = await response.text();
+      try {
+        result = JSON.parse(responseText);
+      } catch {
+        const detail = responseText.trim().slice(0, 240) || `HTTP ${response.status}`;
+        throw new Error(`Server returned a non-JSON response: ${detail}`);
+      }
+      if (!response.ok || !result.success) {
+        throw new Error(result.error || "Order check failed");
+      }
+      for (const key of Object.keys(totals)) totals[key] += result.summary?.[key] || 0;
+      setResyncPhase(result.phase || "scan");
+      setResyncSummary({ ...totals, fromCursor: result.fromCursor, toCursor: result.toCursor || result.fromCursor });
+    } while (result.hasMore);
+
+    setResyncSummary((previous) => ({ ...previous, complete: true }));
     shopify.toast.show(
-      `Checked ${result.summary.checked}: ${result.summary.created} created, ${result.summary.retried} retried, ${result.summary.successful} successful, ${result.summary.skipped} skipped, ${result.summary.failed} failed`,
-      { duration: 7000, isError: result.summary.failed > 0 }
+      `Checked ${totals.checked}: ${totals.created} created, ${totals.retried} retried, ${totals.successful} successful, ${totals.skipped} skipped, ${totals.failed} failed`,
+      { duration: 7000, isError: totals.failed > 0 }
     );
     revalidator.revalidate();
   } catch (error) {
@@ -185,7 +207,7 @@ const checkOutOfSyncOrders = async () => {
             <s-stack direction="inline" gap="small" alignItems="center">
               <s-badge tone="info">{orders.length} records</s-badge>
               <s-button disabled={resyncing} onClick={checkOutOfSyncOrders}>
-                {resyncing ? "Checking Shopify orders…" : "Check out-of-sync orders"}
+                {resyncing ? (resyncPhase === "retry" ? "Retrying failed orders…" : "Checking Shopify orders…") : "Check out-of-sync orders"}
               </s-button>
             </s-stack>
           </s-grid-item>
@@ -200,14 +222,19 @@ const checkOutOfSyncOrders = async () => {
             <s-paragraph tone="info" padding="base">
               Displays high-level order synchronization status between Shopify
               and NetSuite. The check scans Shopify orders page by page and may
-              take time for stores with many orders.
+              take time for stores with many orders. Orders tagged RESYNC_SKIP
+              or SKIP are ignored.
+            </s-paragraph>
+            <s-paragraph tone="subdued" padding="base">
+              Shopify order cursor: {resyncCursor}
             </s-paragraph>
             {resyncError ? (
               <s-paragraph tone="critical" padding="base">Order check failed: {resyncError}</s-paragraph>
             ) : null}
             {resyncSummary ? (
               <s-paragraph tone="success" padding="base">
-                Last check: {resyncSummary.checked} checked, {resyncSummary.created} created, {resyncSummary.retried} retried, {resyncSummary.successful} successful, {resyncSummary.skipped} skipped, {resyncSummary.failed} failed.
+                {resyncSummary.complete ? "Last check: " : "Progress: "}{resyncSummary.checked} checked, {resyncSummary.created} created, {resyncSummary.retried} retried, {resyncSummary.successful} successful, {resyncSummary.skipped} skipped, {resyncSummary.failed} failed.
+                {" "}Cursor: {resyncSummary.fromCursor} → {resyncSummary.toCursor}.
               </s-paragraph>
             ) : null}
           </s-grid-item>

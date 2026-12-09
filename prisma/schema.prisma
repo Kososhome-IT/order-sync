@@ -67,6 +67,17 @@ model OrderSyncLog {
   createdAt       DateTime @default(now())
 }
 
+model OrderResyncCursor {
+  id                   String   @id
+  lastShopifyOrderId   String?
+  scanStartedAt        DateTime?
+  nextPageUrl          String?
+  scanMaxShopifyOrderId String?
+  failedRetryCursor    Int?
+  failedRetryDone      Boolean  @default(false)
+  updatedAt            DateTime @updatedAt
+}
+
 model CompanyMapping {
   id                       String   @id @default(cuid())
 
