@@ -68,13 +68,25 @@ model OrderSyncLog {
 }
 
 model OrderResyncCursor {
-  id                   String   @id
-  lastShopifyOrderId   String?
+  id                   Int      @id @default(autoincrement())
+  scope                String   @unique @default("SHOPIFY_ORDER_RESYNC")
+  lastOrderId          String   @default("0")
+  isRunning            Boolean  @default(false)
   scanStartedAt        DateTime?
   nextPageUrl          String?
   scanMaxShopifyOrderId String?
   failedRetryCursor    Int?
   failedRetryDone      Boolean  @default(false)
+  runTotal            Int      @default(0)
+  runProcessed        Int      @default(0)
+  runCreated          Int      @default(0)
+  runRetried          Int      @default(0)
+  runSuccessful       Int      @default(0)
+  runSkipped          Int      @default(0)
+  runFailed           Int      @default(0)
+  runPhase            String?
+  runLastError        String?
+  runLockUntil        DateTime?
   updatedAt            DateTime @updatedAt
 }
 
