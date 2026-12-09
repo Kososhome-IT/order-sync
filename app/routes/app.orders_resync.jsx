@@ -2,11 +2,14 @@ import prisma from "../db.server";
 import { authenticate, sessionStorage, unauthenticated } from "../shopify.server";
 import { processShopifyOrder } from "../services/netsuite/orderSync.service";
 import { getOrderSource } from "../services/shopify/orderSource.service";
+import { fetchShopifyOrderById } from "../services/shopify/order.service";
 import { json } from "../utils/jsonResponse";
 import { SHOPIFY_CONFIG } from "../constants/integrationConfig";
 
 const LOG = "[ORDER RESYNC]";
-const PAGE_SIZE = 250;
+const CURSOR_ID = "shopify-orders";
+const PAGE_SIZE = 5;
+const FAILED_RETRY_BATCH_SIZE = 5;
 
 export async function action({ request }) {
   await authenticate.admin(request);
@@ -22,144 +25,165 @@ export async function action({ request }) {
 
   const summary = { checked: 0, created: 0, retried: 0, successful: 0, skipped: 0, failed: 0 };
   const startedAt = new Date();
-  console.log(`${LOG} Started`, JSON.stringify({ shop, startedAt: startedAt.toISOString() }));
-
   try {
-    const [failedCreateLogs, successfulCreateLogs] = await Promise.all([
-      prisma.orderSyncLog.findMany({
+    let cursor = await prisma.orderResyncCursor.findUnique({ where: { id: CURSOR_ID } });
+    if (!cursor?.scanStartedAt) {
+      const baseCursor = cursor?.lastShopifyOrderId || "0";
+      cursor = await prisma.orderResyncCursor.upsert({
+        where: { id: CURSOR_ID },
+        create: {
+          id: CURSOR_ID,
+          lastShopifyOrderId: baseCursor,
+          scanStartedAt: startedAt,
+          scanMaxShopifyOrderId: baseCursor,
+          nextPageUrl: null,
+          failedRetryCursor: null,
+          failedRetryDone: false,
+        },
+        update: {
+          scanStartedAt: startedAt,
+          scanMaxShopifyOrderId: baseCursor,
+          nextPageUrl: null,
+          failedRetryCursor: null,
+          failedRetryDone: false,
+        },
+      });
+      console.log(`${LOG} Run started`, JSON.stringify({ fromCursor: baseCursor, startedAt: startedAt.toISOString() }));
+    }
+
+    // Retry a small group per request so large backlogs cannot exceed the proxy timeout.
+    if (!cursor.failedRetryDone) {
+      const failedOrders = await prisma.orderSync.findMany({
         where: {
-          eventType: { in: ["CREATE", "ORDER_CREATE"] },
           status: "FAILED",
-          orderSync: { status: "FAILED", netsuiteOrderId: null },
-        },
-        select: { orderSyncId: true },
-        distinct: ["orderSyncId"],
-      }),
-      prisma.orderSyncLog.findMany({
-        where: {
-          eventType: { in: ["CREATE", "ORDER_CREATE"] },
-          status: "SUCCESS",
-          orderSync: { status: "FAILED", netsuiteOrderId: null },
-        },
-        select: { orderSyncId: true },
-        distinct: ["orderSyncId"],
-      }),
-    ]);
-    const successfulCreateIds = new Set(successfulCreateLogs.map((log) => log.orderSyncId));
-    const failedCreateIds = new Set(
-      failedCreateLogs.map((log) => log.orderSyncId).filter((id) => !successfulCreateIds.has(id))
-    );
-
-    let nextUrl = `https://${shop}/admin/api/${SHOPIFY_CONFIG.apiVersions.adminRest}/orders.json?status=any&limit=${PAGE_SIZE}`;
-    let pageNumber = 0;
-
-    while (nextUrl) {
-      pageNumber += 1;
-      const page = await fetchOrdersPage(nextUrl, session.accessToken);
-      console.log(`${LOG} Shopify page fetched`, JSON.stringify({ page: pageNumber, count: page.orders.length }));
-
-      for (const shopifyOrder of page.orders) {
-        summary.checked += 1;
-        const shopifyOrderId = String(shopifyOrder.id);
-        let record = await prisma.orderSync.findUnique({ where: { shopifyOrderId } });
-        let createdThisRun = false;
-
-        if (!record) {
-          try {
-            record = await prisma.orderSync.create({
-              data: {
-                shopifyOrderId,
-                shopifyOrderName: shopifyOrder.name || null,
-                originSystem: "SHOPIFY",
-                lastSyncedFrom: "SHOPIFY",
-                status: "PENDING",
-                action: "CREATE",
-                webhookPayload: shopifyOrder,
-              },
-            });
-            summary.created += 1;
-            createdThisRun = true;
-          } catch (error) {
-            if (error.code !== "P2002") throw error;
-            record = await prisma.orderSync.findUnique({ where: { shopifyOrderId } });
-          }
-        }
-
-        if (!record) {
-          summary.failed += 1;
-          console.error(`${LOG} Could not create or find OrderSync`, JSON.stringify({ shopifyOrderId }));
-          continue;
-        }
-
-        const isNew = createdThisRun;
-        const shouldRetry = record.status === "FAILED" && !record.netsuiteOrderId && failedCreateIds.has(record.id);
-        if (!isNew && !shouldRetry) {
-          summary.skipped += 1;
-          continue;
-        }
-
-        // Conditional update is the lock: only one webhook/admin run can claim this order.
-        const claim = await prisma.orderSync.updateMany({
-          where: {
-            id: record.id,
-            status: shouldRetry ? "FAILED" : "PENDING",
-            netsuiteOrderId: null,
+          netsuiteOrderId: null,
+          ...(cursor.failedRetryCursor ? { id: { gt: cursor.failedRetryCursor } } : {}),
+          logs: {
+            some: { eventType: { in: ["CREATE", "ORDER_CREATE"] }, status: "FAILED" },
+            none: { eventType: { in: ["CREATE", "ORDER_CREATE"] }, status: "SUCCESS" },
           },
-          data: { status: "PROCESSING", webhookPayload: shopifyOrder },
-        });
-        if (!claim.count) {
-          summary.skipped += 1;
-          continue;
-        }
+        },
+        orderBy: { id: "asc" },
+        take: FAILED_RETRY_BATCH_SIZE,
+      });
 
+      for (const record of failedOrders) {
+        summary.checked += 1;
         try {
-          const { admin } = await unauthenticated.admin(shop);
-          const source = await getOrderSource(admin, shopifyOrder.id);
-          if (source === "NETSUITE") {
-            await prisma.orderSync.update({ where: { id: record.id }, data: { status: "SKIPPED" } });
+          const shopifyOrder = await fetchShopifyOrderById({
+            shop,
+            accessToken: session.accessToken,
+            orderId: record.shopifyOrderId,
+          });
+          if (hasResyncSkipTag(shopifyOrder)) {
+            await prisma.orderSync.updateMany({
+              where: { id: record.id, status: "FAILED", netsuiteOrderId: null },
+              data: { status: "SKIPPED", errorMessage: "Skipped by Shopify RESYNC_SKIP/SKIP tag" },
+            });
             summary.skipped += 1;
+            console.log(`${LOG} Skipped tagged failed order`, JSON.stringify({ shopifyOrderId: record.shopifyOrderId, tags: shopifyOrder.tags }));
             continue;
           }
-
-          if (shouldRetry) summary.retried += 1;
-          const netsuiteOrderId = await processShopifyOrder(record.id, { shopifyOrder });
-          await prisma.orderSync.update({
-            where: { id: record.id },
-            data: { status: "SUCCESS", netsuiteOrderId, errorMessage: null },
-          });
-          summary.successful += 1;
+          const result = await processOrderRecord({ record, shopifyOrder, shop, retry: true });
+          summary.retried += result.retried ? 1 : 0;
+          summary.successful += result.outcome === "successful" ? 1 : 0;
+          summary.skipped += result.outcome === "skipped" ? 1 : 0;
+          summary.failed += result.outcome === "failed" ? 1 : 0;
         } catch (error) {
           summary.failed += 1;
-          const failureUpdate = await prisma.orderSync.updateMany({
-            where: { id: record.id, status: "PROCESSING", netsuiteOrderId: null },
-            data: { status: "FAILED", errorMessage: error.message },
-          });
-          if (failureUpdate.count) {
-            await prisma.orderSyncLog.create({
-              data: {
-                orderSyncId: record.id,
-                sourceSystem: "SHOPIFY",
-                direction: "SHOPIFY_TO_NETSUITE",
-                eventType: "CREATE",
-                status: "FAILED",
-                message: error.message,
-                errorPayload: { message: error.message },
-              },
-            });
-          }
-          console.error(`${LOG} Order processing failed`, JSON.stringify({ shopifyOrderId, orderSyncId: record.id, error: error.message }));
+          console.error(`${LOG} Failed to prepare retry`, JSON.stringify({ orderSyncId: record.id, error: error.message }));
         }
       }
 
-      console.log(`${LOG} Progress`, JSON.stringify({ page: pageNumber, ...summary }));
-      nextUrl = page.nextUrl;
+      const lastFailedId = failedOrders.at(-1)?.id ?? cursor.failedRetryCursor;
+      const retryPhaseDone = failedOrders.length < FAILED_RETRY_BATCH_SIZE;
+      cursor = await prisma.orderResyncCursor.update({
+        where: { id: CURSOR_ID },
+        data: { failedRetryCursor: lastFailedId, failedRetryDone: retryPhaseDone },
+      });
+
+      if (!retryPhaseDone || failedOrders.length > 0) {
+        console.log(`${LOG} Retry batch progress`, JSON.stringify({ ...summary, afterOrderSyncId: lastFailedId }));
+        return json({ success: true, hasMore: true, phase: "retry", summary, fromCursor: cursor.lastShopifyOrderId });
+      }
     }
 
-    const completedAt = new Date();
-    console.log(`${LOG} Completed`, JSON.stringify({ ...summary, startedAt: startedAt.toISOString(), completedAt: completedAt.toISOString() }));
-    return json({ success: true, summary, startedAt: startedAt.toISOString(), completedAt: completedAt.toISOString() });
+    const fromCursor = cursor.lastShopifyOrderId || "0";
+    const initialUrl = `https://${shop}/admin/api/${SHOPIFY_CONFIG.apiVersions.adminRest}/orders.json?status=any&limit=${PAGE_SIZE}&since_id=${encodeURIComponent(fromCursor)}`;
+    const page = await fetchOrdersPage(cursor.nextPageUrl || initialUrl, session.accessToken);
+    let highestOrderId = cursor.scanMaxShopifyOrderId || fromCursor;
+
+    for (const shopifyOrder of page.orders) {
+      summary.checked += 1;
+      const shopifyOrderId = String(shopifyOrder.id);
+      if (BigInt(shopifyOrderId) > BigInt(highestOrderId)) highestOrderId = shopifyOrderId;
+      if (hasResyncSkipTag(shopifyOrder)) {
+        summary.skipped += 1;
+        console.log(`${LOG} Skipped tagged Shopify order`, JSON.stringify({ shopifyOrderId, tags: shopifyOrder.tags }));
+        continue;
+      }
+      let record = await prisma.orderSync.findUnique({ where: { shopifyOrderId } });
+      let createdThisRun = false;
+
+      if (!record) {
+        try {
+          record = await prisma.orderSync.create({
+            data: {
+              shopifyOrderId,
+              shopifyOrderName: shopifyOrder.name || null,
+              originSystem: "SHOPIFY",
+              lastSyncedFrom: "SHOPIFY",
+              status: "PENDING",
+              action: "CREATE",
+              webhookPayload: shopifyOrder,
+            },
+          });
+          summary.created += 1;
+          createdThisRun = true;
+        } catch (error) {
+          if (error.code !== "P2002") throw error;
+          record = await prisma.orderSync.findUnique({ where: { shopifyOrderId } });
+        }
+      }
+
+      if (!record) throw new Error(`Could not create or find OrderSync for Shopify order ${shopifyOrderId}`);
+      // A prior request may have created the record but timed out before claiming it.
+      const shouldProcess = createdThisRun || (record.status === "PENDING" && record.action === "CREATE" && !record.netsuiteOrderId);
+      if (!shouldProcess) {
+        summary.skipped += 1;
+        continue;
+      }
+
+      const result = await processOrderRecord({ record, shopifyOrder, shop, retry: false });
+      summary.successful += result.outcome === "successful" ? 1 : 0;
+      summary.skipped += result.outcome === "skipped" ? 1 : 0;
+      summary.failed += result.outcome === "failed" ? 1 : 0;
+    }
+
+    const hasMore = Boolean(page.nextUrl);
+    if (hasMore) {
+      await prisma.orderResyncCursor.update({
+        where: { id: CURSOR_ID },
+        data: { nextPageUrl: page.nextUrl, scanMaxShopifyOrderId: highestOrderId },
+      });
+    } else {
+      await prisma.orderResyncCursor.update({
+        where: { id: CURSOR_ID },
+        data: {
+          lastShopifyOrderId: highestOrderId,
+          scanStartedAt: null,
+          nextPageUrl: null,
+          scanMaxShopifyOrderId: null,
+          failedRetryCursor: null,
+          failedRetryDone: true,
+        },
+      });
+    }
+
+    console.log(`${LOG} Batch progress`, JSON.stringify({ ...summary, hasMore, fromCursor, toCursor: highestOrderId }));
+    return json({ success: true, hasMore, phase: "scan", summary, fromCursor, toCursor: highestOrderId });
   } catch (error) {
-    console.error(`${LOG} Run failed`, JSON.stringify({ ...summary, error: error.message }));
+    console.error(`${LOG} Batch failed`, JSON.stringify({ ...summary, error: error.message }));
     return json({ success: false, summary, error: error.message }, { status: 500 });
   }
 }
@@ -179,4 +203,55 @@ async function fetchOrdersPage(url, accessToken) {
   const nextLink = response.headers.get("Link")?.split(",").find((part) => part.includes('rel="next"'));
   const nextUrl = nextLink?.match(/<([^>]+)>/)?.[1] || null;
   return { orders: body.orders || [], nextUrl };
+}
+
+async function processOrderRecord({ record, shopifyOrder, shop, retry }) {
+  const claim = await prisma.orderSync.updateMany({
+    where: { id: record.id, status: retry ? "FAILED" : "PENDING", netsuiteOrderId: null },
+    data: { status: "PROCESSING", webhookPayload: shopifyOrder },
+  });
+  if (!claim.count) return { outcome: "skipped", retried: false };
+
+  try {
+    const { admin } = await unauthenticated.admin(shop);
+    const source = await getOrderSource(admin, shopifyOrder.id);
+    if (source === "NETSUITE") {
+      await prisma.orderSync.update({ where: { id: record.id }, data: { status: "SKIPPED" } });
+      return { outcome: "skipped", retried: false };
+    }
+
+    const netsuiteOrderId = await processShopifyOrder(record.id, { shopifyOrder });
+    await prisma.orderSync.update({
+      where: { id: record.id },
+      data: { status: "SUCCESS", netsuiteOrderId, errorMessage: null },
+    });
+    return { outcome: "successful", retried: retry };
+  } catch (error) {
+    const failureUpdate = await prisma.orderSync.updateMany({
+      where: { id: record.id, status: "PROCESSING", netsuiteOrderId: null },
+      data: { status: "FAILED", errorMessage: error.message },
+    });
+    if (failureUpdate.count) {
+      await prisma.orderSyncLog.create({
+        data: {
+          orderSyncId: record.id,
+          sourceSystem: "SHOPIFY",
+          direction: "SHOPIFY_TO_NETSUITE",
+          eventType: "CREATE",
+          status: "FAILED",
+          message: error.message,
+          errorPayload: { message: error.message },
+        },
+      });
+    }
+    console.error(`${LOG} Order processing failed`, JSON.stringify({ shopifyOrderId: record.shopifyOrderId, orderSyncId: record.id, error: error.message }));
+    return { outcome: "failed", retried: retry };
+  }
+}
+
+function hasResyncSkipTag(order) {
+  const tags = Array.isArray(order?.tags)
+    ? order.tags
+    : String(order?.tags || "").split(",");
+  return tags.some((tag) => ["RESYNC_SKIP", "SKIP"].includes(String(tag).trim().toUpperCase()));
 }
