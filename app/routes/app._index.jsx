@@ -1,5 +1,4 @@
-import { useLoaderData } from "react-router";
-import { useNavigate } from "react-router";
+import { useLoaderData, useNavigate, useRevalidator } from "react-router";
 import prisma from "../db.server";
 import { authenticate } from "../shopify.server";
 import { useState } from "react";
@@ -91,9 +90,13 @@ export default function OrderSyncDashboard() {
   sortOrder,
 } = useLoaderData();
   const navigate = useNavigate();
+  const revalidator = useRevalidator();
   const [selectedPayload, setSelectedPayload] = useState(null);
   const [toast, setToast] = useState(null);
   const [retryingId, setRetryingId] = useState(null);
+  const [resyncing, setResyncing] = useState(false);
+  const [resyncSummary, setResyncSummary] = useState(null);
+  const [resyncError, setResyncError] = useState(null);
   const [search, setSearch] = useState(loaderSearch || "");
   const showToast = (message, isError = false) => {
   shopify.toast.show(message, {
@@ -140,6 +143,29 @@ const retryOrder = async (orderSyncId) => {
     setRetryingId(null);
   }
 };
+const checkOutOfSyncOrders = async () => {
+  setResyncing(true);
+  setResyncSummary(null);
+  setResyncError(null);
+  try {
+    const response = await fetch("/app/orders_resync", { method: "POST" });
+    const result = await response.json();
+    if (!response.ok || !result.success) {
+      throw new Error(result.error || "Order check failed");
+    }
+    setResyncSummary(result.summary);
+    shopify.toast.show(
+      `Checked ${result.summary.checked}: ${result.summary.created} created, ${result.summary.retried} retried, ${result.summary.successful} successful, ${result.summary.skipped} skipped, ${result.summary.failed} failed`,
+      { duration: 7000, isError: result.summary.failed > 0 }
+    );
+    revalidator.revalidate();
+  } catch (error) {
+    setResyncError(error.message || "Order check failed");
+    shopify.toast.show(error.message || "Order check failed", { duration: 7000, isError: true });
+  } finally {
+    setResyncing(false);
+  }
+};
   return (
     <s-page title="Order Sync Dashboard" inlineSize="large">
       <s-section padding="none">
@@ -156,7 +182,12 @@ const retryOrder = async (orderSyncId) => {
           </s-grid-item>
 
           <s-grid-item>
-            <s-badge tone="info">{orders.length} records</s-badge>
+            <s-stack direction="inline" gap="small" alignItems="center">
+              <s-badge tone="info">{orders.length} records</s-badge>
+              <s-button disabled={resyncing} onClick={checkOutOfSyncOrders}>
+                {resyncing ? "Checking Shopify orders…" : "Check out-of-sync orders"}
+              </s-button>
+            </s-stack>
           </s-grid-item>
         </s-grid>
         <s-grid
@@ -168,8 +199,17 @@ const retryOrder = async (orderSyncId) => {
           <s-grid-item>
             <s-paragraph tone="info" padding="base">
               Displays high-level order synchronization status between Shopify
-              and NetSuite.
+              and NetSuite. The check scans Shopify orders page by page and may
+              take time for stores with many orders.
             </s-paragraph>
+            {resyncError ? (
+              <s-paragraph tone="critical" padding="base">Order check failed: {resyncError}</s-paragraph>
+            ) : null}
+            {resyncSummary ? (
+              <s-paragraph tone="success" padding="base">
+                Last check: {resyncSummary.checked} checked, {resyncSummary.created} created, {resyncSummary.retried} retried, {resyncSummary.successful} successful, {resyncSummary.skipped} skipped, {resyncSummary.failed} failed.
+              </s-paragraph>
+            ) : null}
           </s-grid-item>
         </s-grid>
 
